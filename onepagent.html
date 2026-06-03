@@ -4125,12 +4125,12 @@ async function fetchModelList() {
 function populateModelDropdown(models) {
   const sel = document.getElementById('modelSelect');
   if (!models.length) {
-    sel.innerHTML = `<option value="${API_MODEL}">${API_MODEL}</option>`;
+    sel.innerHTML = `<option value="${esc(API_MODEL)}">${esc(API_MODEL)}</option>`;
     return;
   }
   // Ensure current model is in the list
   if (!models.includes(API_MODEL)) models.unshift(API_MODEL);
-  sel.innerHTML = models.map(m => `<option value="${m}"${m === API_MODEL ? ' selected' : ''}>${m}</option>`).join('');
+  sel.innerHTML = models.map(m => `<option value="${esc(m)}"${m === API_MODEL ? ' selected' : ''}>${esc(m)}</option>`).join('');
 }
 
 // ── Streaming render throttle ───────────────────────────────────
