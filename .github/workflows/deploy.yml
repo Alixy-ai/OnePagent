@@ -26,7 +26,7 @@ jobs:
       - name: Stage site
         run: |
           mkdir -p _site
-          cp onepagent.html _site/index.html
+          cp index.html _site/index.html
           cp onepagent.html _site/onepagent.html
           cp logo.svg _site/logo.svg
           cp manifest.webmanifest _site/manifest.webmanifest
