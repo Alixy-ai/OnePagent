@@ -4971,29 +4971,42 @@ async function _blobBackendDelete(hash) {
   });
 }
 
-async function _refAdjust(hash, delta) {
-  const db = await openBlobDB();
-  return new Promise((res, rej) => {
-    const tx = db.transaction(BLOB_REFS_STORE, 'readwrite');
-    const store = tx.objectStore(BLOB_REFS_STORE);
-    const getReq = store.get(hash);
-    getReq.onsuccess = () => {
-      const cur = getReq.result || 0;
-      const next = cur + delta;
-      if (next <= 0) store.delete(hash);
-      else store.put(next, hash);
-    };
-    tx.oncomplete = () => res((getReq.result || 0) + delta);
-    tx.onerror = () => rej(tx.error);
-  });
+// Per-hash queue of pending adjustments. IndexedDB serializes readwrite
+// transactions per store within a tab, but two concurrent _refAdjust calls
+// can still queue two separate transactions that each read the same stale
+// counter value. Serializing by hash inside a single JS context ensures the
+// second call only opens a txn after the first one has committed.
+const _REF_ADJUST_QUEUES = new Map();
+function _refAdjust(hash, delta) {
+  const key = String(hash);
+  const prior = _REF_ADJUST_QUEUES.get(key) || Promise.resolve(0);
+  const next = prior.then(() => new Promise((res, rej) => {
+    openBlobDB().then(db => {
+      try {
+        const tx = db.transaction(BLOB_REFS_STORE, 'readwrite');
+        const store = tx.objectStore(BLOB_REFS_STORE);
+        const getReq = store.get(key);
+        getReq.onsuccess = () => {
+          const cur = (typeof getReq.result === 'number') ? getReq.result : 0;
+          const nextVal = cur + delta;
+          if (nextVal <= 0) store.delete(key); else store.put(nextVal, key);
+          tx.oncomplete = () => res(nextVal);
+          tx.onerror = () => rej(tx.error);
+        };
+        getReq.onerror = () => rej(getReq.error);
+      } catch (e) { rej(e); }
+    }).catch(rej);
+  }));
+  _REF_ADJUST_QUEUES.set(key, next.catch(() => 0));
+  return next;
 }
 
 async function _refGet(hash) {
   const db = await openBlobDB();
   return new Promise(res => {
     const tx = db.transaction(BLOB_REFS_STORE, 'readonly');
-    const req = tx.objectStore(BLOB_REFS_STORE).get(hash);
-    req.onsuccess = () => res(req.result || 0);
+    const req = tx.objectStore(BLOB_REFS_STORE).get(String(hash));
+    req.onsuccess = () => res((typeof req.result === 'number') ? req.result : 0);
     req.onerror = () => res(0);
   });
 }
@@ -5024,7 +5037,15 @@ const blobStore = {
   async ref(hash) { await _refAdjust(hash, +1); },
   async unref(hash) {
     const next = await _refAdjust(hash, -1);
-    if (next <= 0) await _blobBackendDelete(hash);
+    if (next <= 0) {
+      try { await _blobBackendDelete(hash); }
+      catch (e) {
+        // Blob failed to delete but refcount is already at zero — bump it back
+        // so a future call has another chance to clean it up.
+        console.warn('[blobStore.unref] backend delete failed, restoring refcount:', e);
+        try { await _refAdjust(hash, +1); } catch (_) {}
+      }
+    }
     return next;
   },
   async get(hash) { return _blobBackendGet(hash); },
@@ -5032,16 +5053,20 @@ const blobStore = {
   async refGet(hash) { return _refGet(hash); },
 };
 
-// Walk a vfs subtree and unref every binary leaf's blob. Fire-and-forget.
+// Walk a vfs subtree and unref every binary leaf's blob. Returns a Promise
+// that resolves once all unref calls have been issued — callers that need
+// ordering (e.g. "unref before deleting the parent record") must await it.
 function _unrefVfsSubtree(node) {
-  if (!node) return;
+  if (!node) return Promise.resolve();
   if (node.type === 'file' && node.binary && node.hash) {
-    blobStore.unref(node.hash).catch(e => console.warn('blob unref failed:', e));
-    return;
+    return blobStore.unref(node.hash).catch(e => console.warn('blob unref failed:', e));
   }
   if (node.type === 'dir' && node.children) {
-    for (const ch of Object.values(node.children)) _unrefVfsSubtree(ch);
+    const pending = [];
+    for (const ch of Object.values(node.children)) pending.push(_unrefVfsSubtree(ch));
+    return Promise.all(pending);
   }
+  return Promise.resolve();
 }
 
 // Deep-clone a vfs node into destParent[destName], bumping blob refs for
@@ -5085,10 +5110,11 @@ async function deleteConvDataFromDB(id) {
   try {
     // Unref any blob-backed binary files this conv owned before dropping the record.
     const prior = await loadConvDataFromDB(id);
-    if (prior?.vfs) _unrefVfsSubtree(prior.vfs);
+    if (prior?.vfs) await _unrefVfsSubtree(prior.vfs);
     const db = await openConvDB();
     const tx = db.transaction(CONV_STORE, 'readwrite');
     tx.objectStore(CONV_STORE).delete(id);
+    await new Promise((r, j) => { tx.oncomplete = r; tx.onerror = j; });
   } catch {}
 }
 
@@ -6226,11 +6252,18 @@ async function vfsWriteBinary(path, bytes, skipRender = false) {
   const existing = n.children[fn];
   const { hash, size } = await blobStore.put(bytes);
   // Balance refcount when overwriting: drop the ref held by the old node,
-  // or if same hash, drop the duplicate ref we just added.
-  if (existing?.type === 'file' && existing.binary && existing.hash) {
-    await blobStore.unref(existing.hash);
-  } else if (existing?.type === 'file' && existing.binary && existing.bytes && !existing.hash) {
-    // Legacy in-memory node with raw bytes — no blob ref to drop.
+  // or if same hash, drop the duplicate ref we just added. Also unreference
+  // any subtree that was previously a directory or binary-file-with-raw-bytes.
+  if (existing) {
+    if (existing.type === 'file' && existing.binary && existing.hash && existing.hash !== hash) {
+      try { await blobStore.unref(existing.hash); } catch (e) { console.warn('vfsWriteBinary unref failed', e); }
+    } else if (existing.type === 'file' && existing.binary && existing.hash && existing.hash === hash) {
+      // Same content — drop the duplicate ref added by put().
+      try { await blobStore.unref(hash); } catch (e) { console.warn('vfsWriteBinary unref(same-hash) failed', e); }
+    } else {
+      // Directory / non-binary file / legacy raw-bytes file — unreference any blob leaves.
+      _unrefVfsSubtree(existing);
+    }
   }
   n.children[fn] = {
     type: 'file',
@@ -6561,8 +6594,14 @@ async function toolPythonExec(input) {
           const parts = p.slice(1).split('/'); const fn = parts.pop(); let n = vfs;
           for (const q of parts) { if (!n.children[q]) n.children[q] = { type: 'dir', children: {} }; n = n.children[q]; }
           const prior = n.children[fn];
-          if (prior?.type === 'file' && prior.binary && prior.hash) {
-            _pyPendingUnrefs.push(prior.hash);
+          if (prior) {
+            if (prior.type === 'file' && prior.binary && prior.hash) {
+              _pyPendingUnrefs.push(prior.hash);
+            } else {
+              // Directory / non-binary file / legacy raw bytes — unreference
+              // any blob leaves we're about to overwrite.
+              _unrefVfsSubtree(prior);
+            }
           }
           n.children[fn] = {
             type: 'file', binary: true, size: bytes.length,
@@ -11073,6 +11112,8 @@ function vfsRead(path) { const n = vfsResolve(path); if (!n) return { error: `Fi
 function vfsWrite(path, content, skipRender = false) {
   path = normPath(path); const parts = path.slice(1).split('/'); const fn = parts.pop(); let n = vfs;
   for (const p of parts) { if (!n.children[p]) n.children[p] = { type: 'dir', children: {} }; n = n.children[p]; if (n.type !== 'dir') return { error: `${p} is not a directory` }; }
+  const prior = n.children[fn];
+  if (prior) _unrefVfsSubtree(prior);
   n.children[fn] = { type: 'file', content, modified: Date.now() }; if (!skipRender) renderFileTree(); return { ok: true, path, bytes: content.length };
 }
 function vfsDelete(path) { path = normPath(path); if (path === '/') return { error: 'Cannot delete root' }; const parts = path.slice(1).split('/'); const nm = parts.pop(); let n = vfs; for (const p of parts) { if (!n.children[p]) return { error: `Not found: ${path}` }; n = n.children[p]; } if (!n.children[nm]) return { error: `Not found: ${path}` }; _unrefVfsSubtree(n.children[nm]); delete n.children[nm]; renderFileTree(); return { ok: true }; }
