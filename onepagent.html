@@ -107,7 +107,7 @@ function ptCollect(tokens, v) {
         case 'em': w(t.tokens || [], Object.assign({}, m, { italic: true })); break;
         case 'del': w(t.tokens || [], Object.assign({}, m, { strike: true })); break;
         case 'codespan': if (t.text) add({ bm: 'normal', cn: 'pt-frag pt-frag-code', ew: PT_INLINE_CODE_EXTRA, ft: PT_CODE_FONT, hr: null, tx: ptUnesc(t.text) }); break;
-        case 'link': w(t.tokens || [], Object.assign({}, m, { href: t.href })); break;
+        case 'link': w(t.tokens || [], Object.assign({}, m, { href: safeUrl(t.href) })); break;
         case 'image': add({ bm: 'never', cn: 'pt-frag pt-frag-chip', ew: PT_IMAGE_EXTRA, ft: PT_IMAGE_FONT, hr: null, tx: ptUnesc(t.text || t.href || 'image') }); break;
         case 'br': lines.push([]); break;
         case 'checkbox': add(mk(t.checked ? '[x] ' : '[ ] ', m)); break;
@@ -274,7 +274,13 @@ function ptFrags(frags) {
   for (var i = 0; i < frags.length; i++) {
     var fr = frags[i], n = fr.hr ? document.createElement('a') : document.createElement('span');
     n.className = fr.cn; n.textContent = fr.tx;
-    if (fr.hr && n.tagName === 'A') { n.href = fr.hr; n.target = '_blank'; n.rel = 'noreferrer'; }
+    if (fr.hr && n.tagName === 'A') {
+      // Defense-in-depth: even if a caller ever bypassed the per-token
+      // sanitization, refuse to wire a non-whitelisted URL into the DOM.
+      var safe = safeUrl(fr.hr);
+      if (!safe) { n = document.createElement('span'); n.className = fr.cn; n.textContent = fr.tx; }
+      else { n.href = safe; n.target = '_blank'; n.rel = 'noopener noreferrer nofollow'; }
+    }
     f.appendChild(n);
   }
   return f;
@@ -2137,7 +2143,7 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
       <button class="html-modal-close" onclick="closeHtmlModal()">&times;</button>
     </div>
     <div class="html-modal-body">
-      <iframe class="html-modal-preview" id="htmlModalPreview" sandbox="allow-scripts allow-same-origin"></iframe>
+      <iframe class="html-modal-preview" id="htmlModalPreview" sandbox="allow-scripts allow-popups allow-forms" referrerpolicy="no-referrer"></iframe>
       <div class="md-modal-preview" id="mdModalPreview" style="display:none"></div>
       <div class="html-modal-source" id="htmlModalSource"></div>
     </div>
@@ -10839,7 +10845,21 @@ function showPlanApprovalModal(plan) {
     if (body) {
       // Render plan text as markdown if marked is available, else escape.
       if (typeof marked !== 'undefined' && marked.parse) {
-        try { body.innerHTML = marked.parse(plan); }
+        try {
+          body.innerHTML = marked.parse(plan);
+          // Defense-in-depth: neuter any javascript:/data: URLs.
+          try {
+            body.querySelectorAll('a[href]').forEach(function (a) {
+              var s = safeUrl(a.getAttribute('href'));
+              if (s) { a.href = s; a.rel = 'noopener noreferrer nofollow'; a.target = '_blank'; }
+              else { a.removeAttribute('href'); }
+            });
+            body.querySelectorAll('img[src]').forEach(function (e) {
+              var s = safeUrl(e.getAttribute('src'));
+              if (s) { e.src = s; } else { e.removeAttribute('src'); }
+            });
+          } catch (_) {}
+        }
         catch { body.textContent = plan; }
       } else {
         body.textContent = plan;
@@ -14654,6 +14674,29 @@ function feNewFolderIn(dirPath) {
 }
 function getFileIcon(n) { const e = n.split('.').pop().toLowerCase(); return { py:'i:code', js:'i:code', ts:'i:code', html:'i:globe', css:'i:palette', json:'i:braces', md:'i:file-text', yaml:'i:settings', yml:'i:settings', txt:'i:file-text', png:'i:image', jpg:'i:image', jpeg:'i:image', gif:'i:image', webp:'i:image', svg:'i:image', pdf:'i:file', pptx:'i:chart', xlsx:'i:sheet', xls:'i:sheet', docx:'i:file-text', doc:'i:file-text', zip:'i:archive', mp3:'i:music', mp4:'i:film' }[e] || 'i:file-text'; }
 function esc(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+// Safe URL allow-list for href/src attributes fed from untrusted markdown
+// (LLM output, user input). Rejects javascript:, vbscript:, data:, file:
+// and any non-whitelisted scheme to neutralize reflected XSS via clickable
+// links / loaded resources. Returns '' (empty) when the URL is disallowed,
+// which the browser will interpret as the current page — harmless.
+const SAFE_URL_SCHEMES = new Set(['http', 'https', 'mailto', 'tel', 'ftp', 'ftps', 'sftp', 'news', 'nntp', 'irc', 'ircs', 'xmpp', 'webcal', 'blob']);
+function safeUrl(u) {
+  if (u == null) return '';
+  const s = String(u).trim();
+  if (!s) return '';
+  // Allow protocol-relative and same-origin paths / hashes / queries
+  // unconditionally; they can never run arbitrary script.
+  if (/^[/#?]/.test(s)) return s;
+  if (/^[A-Za-z0-9._-]+:/m.test(s) === false) return s; // no colon => relative
+  try {
+    const url = new URL(s, window.location.href);
+    const proto = url.protocol.replace(/:$/, '').toLowerCase();
+    if (!SAFE_URL_SCHEMES.has(proto)) return '';
+    return url.toString();
+  } catch (_) {
+    return '';
+  }
+}
 function iconHtml(icon, cls='ui-icon') {
   const v = (icon == null) ? '' : String(icon).trim();
   const m = v.match(/^i:([a-z0-9-]+)$/i);
@@ -14885,6 +14928,20 @@ function openPreviewModal(filePath, content, type) {
     iframe.srcdoc = '';
     mdDiv.style.display = '';
     mdDiv.innerHTML = marked.parse(content, { breaks: true });
+    // Post-sanitize: strip javascript:/data: schemes that marked passes
+    // through unchanged, and force external-link semantics.
+    try {
+      mdDiv.querySelectorAll('a[href]').forEach(function (a) {
+        var s = safeUrl(a.getAttribute('href'));
+        if (s) { a.href = s; a.rel = 'noopener noreferrer nofollow'; a.target = '_blank'; }
+        else { a.removeAttribute('href'); a.removeAttribute('target'); a.removeAttribute('rel'); }
+      });
+      mdDiv.querySelectorAll('img[src], source[src], audio[src], video[src]').forEach(function (e) {
+        var s = safeUrl(e.getAttribute('src'));
+        if (s) { e.src = s; }
+        else { e.removeAttribute('src'); }
+      });
+    } catch (_) {}
     mdDiv.querySelectorAll('pre code').forEach(b => hljs.highlightElement(b));
     // Source view
     let h; try { h = hljs.highlight(content, { language: 'markdown' }).value; } catch { h = esc(content); }
@@ -17064,6 +17121,20 @@ function renderMd(el, t) {
   if (!rendered) {
     try {
       el.innerHTML = marked.parse(displayText, { breaks: true, gfm: true });
+      // Sanitize any link/image URLs that came from marked.parse() — it does
+      // NOT strip javascript:/data: schemes by default, so post-process.
+      try {
+        el.querySelectorAll('a[href]').forEach(function (a) {
+          var s = safeUrl(a.getAttribute('href'));
+          if (s) { a.href = s; a.rel = 'noopener noreferrer nofollow'; a.target = '_blank'; }
+          else { a.removeAttribute('href'); a.removeAttribute('target'); a.removeAttribute('rel'); }
+        });
+        el.querySelectorAll('img[src], source[src], audio[src], video[src]').forEach(function (el) {
+          var s = safeUrl(el.getAttribute('src'));
+          if (s) { el.src = s; }
+          else { el.removeAttribute('src'); }
+        });
+      } catch (_) {}
       try { el.querySelectorAll('pre code').forEach(b => hljs.highlightElement(b)); } catch {}
       rendered = true;
     } catch (e) {
@@ -17079,7 +17150,11 @@ function renderMd(el, t) {
 function _renderHtmlFrame(el, html) {
   const iframe = document.createElement('iframe');
   iframe.className = 'msg-html-frame';
-  iframe.setAttribute('sandbox', 'allow-scripts allow-same-origin');
+  // Render untrusted HTML in an opaque origin: scripts can run inside the
+  // iframe (so content previewing works) but they cannot read or modify the
+  // host page (no same-origin, no window.parent access, no cookie access).
+  iframe.setAttribute('sandbox', 'allow-scripts allow-popups allow-forms');
+  iframe.referrerPolicy = 'no-referrer';
   iframe.srcdoc = html;
   iframe.onload = () => { try { const h = iframe.contentDocument.documentElement.scrollHeight; iframe.style.height = Math.min(Math.max(h + 4, 220), 700) + 'px'; } catch {} };
   el.innerHTML = '';
