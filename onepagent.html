@@ -10160,7 +10160,7 @@ async function _buildLocalState() {
     providers: _syncSafeProviders(),
     activeProviderId: getActiveProviderId(),
     mcpTools: Array.isArray(mcpTools) ? mcpTools.filter(t => !t.serverId) : [],
-    mcpServers: Array.isArray(mcpServers) ? mcpServers.map(s => ({ id: s.id, name: s.name, type: s.type, url: s.url, token: s.token, enabled: s.enabled !== false, corsProxy: s.corsProxy || '' })) : [],
+    mcpServers: Array.isArray(mcpServers) ? mcpServers.map(s => ({ id: s.id, name: s.name, type: s.type, url: s.url, token: '', enabled: s.enabled !== false, corsProxy: s.corsProxy || '' })) : [],
     mcpCorsProxy,
     disabledTools: disabledTools instanceof Set ? [...disabledTools] : [],
     hooks: Array.isArray(hooks) ? hooks : [],
@@ -10259,7 +10259,14 @@ async function _applyRemoteState(remote, objs, blobMap) {
         for (const srv of mcpServers.slice()) {
           if (!keepIds.has(srv.id)) { await mcpDisconnectServer(srv); _mcpRuntime.delete(srv.id); }
         }
-        mcpServers = s.mcpServers.slice();
+        // Preserve locally-configured bearer tokens — tokens are stripped on
+        // the push side of cloud sync to keep credentials inside each browser.
+        const localTokens = {};
+        for (const srv of mcpServers) if (srv.token) localTokens[srv.id] = srv.token;
+        mcpServers = s.mcpServers.map(srv => ({
+          ...srv,
+          token: srv.token || localTokens[srv.id] || ''
+        }));
         saveMcpServers();
         // Auto-connect fresh set in the background.
         initAllMcpServers().catch(() => {});
@@ -10405,7 +10412,12 @@ async function _applyV1Snapshot(snap) {
     for (const srv of mcpServers.slice()) {
       if (!keepIds.has(srv.id)) { await mcpDisconnectServer(srv); _mcpRuntime.delete(srv.id); }
     }
-    mcpServers = snap.mcpServers.slice();
+    const localTokens = {};
+    for (const srv of mcpServers) if (srv.token) localTokens[srv.id] = srv.token;
+    mcpServers = snap.mcpServers.map(srv => ({
+      ...srv,
+      token: srv.token || localTokens[srv.id] || ''
+    }));
     saveMcpServers();
     initAllMcpServers().catch(() => {});
   }
