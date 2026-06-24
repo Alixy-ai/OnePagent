@@ -7381,9 +7381,20 @@ async function toolPythonExecRemote(input) {
   const code = input?.code || '';
   if (!code) return 'Error: code is required.';
   const pkgs = Array.isArray(input?.packages) ? input.packages : [];
+  // Validate package names to prevent shell injection
+  const safePkgRe = /^[A-Za-z0-9_\-\.]+$/; // alphanumeric, underscore, dash, dot only
+  const validatedPkgs = [];
+  for (const p of pkgs) {
+    const pkgStr = String(p).trim();
+    if (!pkgStr) continue;
+    if (!safePkgRe.test(pkgStr)) {
+      return `Error: Invalid package name "${pkgStr}". Package names may only contain alphanumeric characters, underscores, dashes, and dots.`;
+    }
+    validatedPkgs.push(pkgStr);
+  }
   return _remoteWrap(input, async (convId) => {
-    if (pkgs.length) {
-      const r = await daytonaClient.execShell(convId, 'pip install --quiet ' + pkgs.map(p => `'${String(p).replace(/'/g, "'\\''")}'`).join(' '));
+    if (validatedPkgs.length) {
+      const r = await daytonaClient.execShell(convId, 'pip install --quiet ' + validatedPkgs.join(' '));
       if (r.exitCode) return { stdout: r.stdout, stderr: 'pip install failed:\n' + r.stderr, exitCode: r.exitCode };
     }
     return daytonaClient.execPython(convId, code);
