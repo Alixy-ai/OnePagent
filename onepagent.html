@@ -18187,28 +18187,46 @@ function toggleSection(titleEl) {
 // stash bytes into the blob store. Idempotent: records are stamped with a
 // `_schema: 'v3-hashed'` marker so we don't re-ref blobs on subsequent boots.
 async function _migrateLegacyVfsBytes() {
+  let db;
   try {
-    const db = await openConvDB();
-    const keys = await new Promise((res, rej) => {
+    db = await openConvDB();
+  } catch (e) {
+    console.warn('[blob migration] Failed to open database:', e);
+    return;
+  }
+  let keys;
+  try {
+    keys = await new Promise((res, rej) => {
       const tx = db.transaction(CONV_STORE, 'readonly');
       const r = tx.objectStore(CONV_STORE).getAllKeys();
       r.onsuccess = () => res(r.result || []);
       r.onerror = () => rej(r.error);
     });
-    let migratedCount = 0;
-    for (const key of keys) {
-      const record = await loadConvDataFromDB(key);
-      if (!record) continue;
-      if (record._schema === 'v3-hashed') continue;
+  } catch (e) {
+    console.warn('[blob migration] Failed to enumerate records:', e);
+    return;
+  }
+  let migratedCount = 0;
+  for (const key of keys) {
+    let record;
+    try {
+      record = await loadConvDataFromDB(key);
+    } catch (e) {
+      console.warn(`[blob migration] Failed to load record ${key}, skipping:`, e);
+      continue;
+    }
+    if (!record) continue;
+    if (record._schema === 'v3-hashed') continue;
+    try {
       const hadBytes = await _migrateVfsTree(record.vfs);
       record._schema = 'v3-hashed';
       await saveConvDataToDB(key, record);
       if (hadBytes) migratedCount++;
+    } catch (e) {
+      console.warn(`[blob migration] Failed to migrate record ${key}, skipping:`, e);
     }
-    if (migratedCount) console.log(`[blob migration] Rewrote ${migratedCount} conversation record(s).`);
-  } catch (e) {
-    console.warn('[blob migration] failed:', e);
   }
+  if (migratedCount) console.log(`[blob migration] Rewrote ${migratedCount} conversation record(s).`);
 }
 
 async function _migrateVfsTree(node) {
