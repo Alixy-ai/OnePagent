@@ -2137,7 +2137,7 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
       <button class="html-modal-close" onclick="closeHtmlModal()">&times;</button>
     </div>
     <div class="html-modal-body">
-      <iframe class="html-modal-preview" id="htmlModalPreview" sandbox="allow-scripts allow-same-origin"></iframe>
+      <iframe class="html-modal-preview" id="htmlModalPreview" sandbox="allow-scripts"></iframe>
       <div class="md-modal-preview" id="mdModalPreview" style="display:none"></div>
       <div class="html-modal-source" id="htmlModalSource"></div>
     </div>
@@ -17182,9 +17182,34 @@ function renderMd(el, t) {
 function _renderHtmlFrame(el, html) {
   const iframe = document.createElement('iframe');
   iframe.className = 'msg-html-frame';
-  iframe.setAttribute('sandbox', 'allow-scripts allow-same-origin');
+  // SECURITY: Removed allow-same-origin to prevent sandbox escape.
+  // Scripts inside the iframe cannot access parent DOM/localStorage when same-origin is disabled.
+  iframe.setAttribute('sandbox', 'allow-scripts');
   iframe.srcdoc = html;
-  iframe.onload = () => { try { const h = iframe.contentDocument.documentElement.scrollHeight; iframe.style.height = Math.min(Math.max(h + 4, 220), 700) + 'px'; } catch {} };
+  // Height sizing via postMessage from sandboxed iframe
+  iframe.onload = () => {
+    try {
+      // Attempt direct access (will fail cross-origin, which is expected)
+      const h = iframe.contentDocument?.documentElement?.scrollHeight;
+      if (h) iframe.style.height = Math.min(Math.max(h + 4, 220), 700) + 'px';
+    } catch {}
+    // Listen for postMessage height reports from inside the iframe
+    const msgHandler = (e) => {
+      if (e.source === iframe.contentWindow && e.data?.type === 'html-frame-height') {
+        iframe.style.height = Math.min(Math.max(e.data.height + 4, 220), 700) + 'px';
+      }
+    };
+    window.addEventListener('message', msgHandler);
+    // Inject height reporter script into iframe
+    try {
+      const doc = iframe.contentDocument;
+      if (doc) {
+        const script = doc.createElement('script');
+        script.textContent = `(() => { const report = () => parent.postMessage({type:'html-frame-height',height:document.documentElement.scrollHeight},'*'); report(); new ResizeObserver(report).observe(document.body); })();`;
+        doc.body?.appendChild(script);
+      }
+    } catch {}
+  };
   el.innerHTML = '';
   el.appendChild(iframe);
 }
