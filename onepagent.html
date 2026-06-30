@@ -5115,12 +5115,12 @@ async function loadConvDataFromDB(id) {
 
 async function deleteConvDataFromDB(id) {
   try {
-    // Unref any blob-backed binary files this conv owned before dropping the record.
     const prior = await loadConvDataFromDB(id);
     if (prior?.vfs) _unrefVfsSubtree(prior.vfs);
     const db = await openConvDB();
     const tx = db.transaction(CONV_STORE, 'readwrite');
     tx.objectStore(CONV_STORE).delete(id);
+    await new Promise((r, j) => { tx.oncomplete = r; tx.onerror = () => j(tx.error); });
   } catch {}
 }
 
@@ -5129,7 +5129,7 @@ async function loadConvMetaFromDB() {
 }
 
 async function saveConvMetaToDB(list) {
-  try { const db = await openConvDB(); const tx = db.transaction(CONV_META_STORE, 'readwrite'); tx.objectStore(CONV_META_STORE).put(list, CONV_META_KEY); } catch (e) { console.warn('Conv meta DB save error:', e); }
+  try { const db = await openConvDB(); const tx = db.transaction(CONV_META_STORE, 'readwrite'); tx.objectStore(CONV_META_STORE).put(list, CONV_META_KEY); await new Promise((r, j) => { tx.oncomplete = r; tx.onerror = () => j(tx.error); }); } catch (e) { console.warn('Conv meta DB save error:', e); }
 }
 
 async function loadConvFoldersFromDB() {
@@ -5137,7 +5137,7 @@ async function loadConvFoldersFromDB() {
 }
 
 async function saveConvFoldersToDB() {
-  try { const db = await openConvDB(); const tx = db.transaction(CONV_META_STORE, 'readwrite'); tx.objectStore(CONV_META_STORE).put(convFolders, CONV_FOLDERS_KEY); } catch (e) { console.warn('Conv folders DB save error:', e); }
+  try { const db = await openConvDB(); const tx = db.transaction(CONV_META_STORE, 'readwrite'); tx.objectStore(CONV_META_STORE).put(convFolders, CONV_FOLDERS_KEY); await new Promise((r, j) => { tx.oncomplete = r; tx.onerror = () => j(tx.error); }); } catch (e) { console.warn('Conv folders DB save error:', e); }
 }
 
 async function loadConvHistory() {
@@ -7560,6 +7560,7 @@ async function deleteSkillFilesFromDB(skillName) {
     const db = await openSkillDB();
     const tx = db.transaction(SKILL_STORE, 'readwrite');
     tx.objectStore(SKILL_STORE).delete(skillName);
+    await new Promise((r, j) => { tx.oncomplete = r; tx.onerror = () => j(tx.error); });
   } catch {}
 }
 
@@ -18232,6 +18233,21 @@ async function _migrateVfsTree(node) {
 
 // Init
 marked.setOptions({ gfm: true, breaks: true });
+(function() {
+  if (marked.use) {
+    marked.use({
+      renderer: {
+        html(token) {
+          return esc(token.text);
+        }
+      }
+    });
+  } else if (marked.Renderer && marked.Renderer.prototype) {
+    marked.Renderer.prototype.html = function(token) {
+      return esc(token.text);
+    };
+  }
+})();
 (async function init() {
   applyI18n();
   updateLangButton();
